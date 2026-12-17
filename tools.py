@@ -169,18 +169,187 @@ def list_processes(top: int = 25) -> str:
     )
 
 
+_scale = 1.0  # real screen pixels per screenshot pixel (set by screenshot())
+
+
 def screenshot():
-    """Return a screenshot as an image block Claude can look at."""
+    """Return a screenshot of the main screen as an image Claude can look at.
+
+    The image may be shrunk; click/move coordinates are always given in the
+    coordinates of the LAST screenshot and converted back automatically.
+    """
+    global _scale
     try:
         from PIL import ImageGrab
     except ImportError:
         return "Pillow is not installed. Run: pip install pillow"
-    img = ImageGrab.grab(all_screens=True)
+    _enable_dpi_awareness()
+    img = ImageGrab.grab()
+    real_w, real_h = img.size
     img.thumbnail((1600, 1600))
+    _scale = real_w / img.size[0]
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     data = base64.standard_b64encode(buf.getvalue()).decode()
-    return [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]
+    note = (
+        f"Screenshot is {img.size[0]}x{img.size[1]} pixels (real screen {real_w}x{real_h}). "
+        "Use coordinates from this image for mouse tools."
+    )
+    return [
+        {"type": "text", "text": note},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+    ]
+
+
+# ------------------------------------------------ mouse and keyboard
+# Uses the Windows API through ctypes, so no extra packages are needed.
+# Failsafe: if the mouse is in the very top-left corner (0, 0) the action stops.
+
+_VK = {
+    "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B,
+    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
+    "backspace": 0x08, "delete": 0x2E, "del": 0x2E, "space": 0x20,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+}
+_VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
+
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_MOUSE_FLAGS = {  # button -> (down, up)
+    "left": (0x0002, 0x0004),
+    "right": (0x0008, 0x0010),
+    "middle": (0x0020, 0x0040),
+}
+_dpi_done = False
+
+
+def _enable_dpi_awareness() -> None:
+    global _dpi_done
+    if not _dpi_done and os.name == "nt":
+        import ctypes
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+        _dpi_done = True
+
+
+def _user32():
+    if os.name != "nt":
+        raise RuntimeError("Mouse and keyboard control only works on Windows.")
+    import ctypes
+    _enable_dpi_awareness()
+    return ctypes.windll.user32
+
+
+def _failsafe(user32) -> None:
+    import ctypes
+    from ctypes import wintypes
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    if pt.x == 0 and pt.y == 0:
+        raise RuntimeError("Failsafe: mouse is in the top-left corner, stopping.")
+
+
+def _send_key_events(events) -> None:
+    """events: list of (vk, scan, flags). Sent with SendInput."""
+    import ctypes
+    from ctypes import wintypes
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _Union(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _Union)]
+
+    arr = (INPUT * len(events))()
+    for i, (vk, scan, flags) in enumerate(events):
+        arr[i].type = 1  # INPUT_KEYBOARD
+        arr[i].ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+
+
+def get_screen_size() -> str:
+    user32 = _user32()
+    return f"{user32.GetSystemMetrics(0)}x{user32.GetSystemMetrics(1)} (real pixels, main screen)"
+
+
+def mouse_move(x: int, y: int) -> str:
+    user32 = _user32()
+    _failsafe(user32)
+    user32.SetCursorPos(int(x * _scale), int(y * _scale))
+    return f"Moved mouse to ({x}, {y})."
+
+
+def mouse_click(x: int, y: int, button: str = "left", double: bool = False) -> str:
+    import time
+    user32 = _user32()
+    _failsafe(user32)
+    if button not in _MOUSE_FLAGS:
+        return "button must be left, right or middle."
+    down, up = _MOUSE_FLAGS[button]
+    user32.SetCursorPos(int(x * _scale), int(y * _scale))
+    time.sleep(0.05)
+    for _ in range(2 if double else 1):
+        user32.mouse_event(down, 0, 0, 0, 0)
+        user32.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.05)
+    return f"{'Double-' if double else ''}clicked {button} at ({x}, {y})."
+
+
+def mouse_scroll(amount: int) -> str:
+    """Positive scrolls up, negative scrolls down (one unit is one wheel notch)."""
+    user32 = _user32()
+    _failsafe(user32)
+    user32.mouse_event(0x0800, 0, 0, (int(amount) * 120) & 0xFFFFFFFF, 0)
+    return f"Scrolled {amount}."
+
+
+def type_text(text: str) -> str:
+    import time
+    user32 = _user32()
+    _failsafe(user32)
+    for ch in text:
+        if ch == "\n":
+            _send_key_events([(0x0D, 0, 0), (0x0D, 0, _KEYEVENTF_KEYUP)])
+        elif ch == "\t":
+            _send_key_events([(0x09, 0, 0), (0x09, 0, _KEYEVENTF_KEYUP)])
+        else:
+            data = ch.encode("utf-16-le")
+            for i in range(0, len(data), 2):
+                unit = int.from_bytes(data[i:i + 2], "little")
+                _send_key_events([(0, unit, _KEYEVENTF_UNICODE),
+                                  (0, unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)])
+        time.sleep(0.005)
+    return f"Typed {len(text)} characters."
+
+
+def press_keys(keys: str) -> str:
+    """Press a shortcut, e.g. 'ctrl+c', 'alt+tab', 'win+r', 'enter', 'f5'."""
+    user32 = _user32()
+    _failsafe(user32)
+    codes = []
+    for name in keys.lower().replace(" ", "").split("+"):
+        if name in _VK:
+            codes.append(_VK[name])
+        elif len(name) == 1 and name.isalnum():
+            codes.append(ord(name.upper()))
+        else:
+            return f"Unknown key: {name!r}"
+    events = [(vk, 0, 0) for vk in codes] + [(vk, 0, _KEYEVENTF_KEYUP) for vk in reversed(codes)]
+    _send_key_events(events)
+    return f"Pressed {keys}."
 
 
 # ------------------------------------------------------- registry
@@ -196,6 +365,12 @@ RISK = {
     "set_clipboard": "write",
     "list_processes": "read",
     "screenshot": "read",
+    "get_screen_size": "read",
+    "mouse_move": "write",
+    "mouse_click": "write",
+    "mouse_scroll": "write",
+    "type_text": "write",
+    "press_keys": "write",
 }
 
 FUNCTIONS = {
@@ -209,6 +384,12 @@ FUNCTIONS = {
     "set_clipboard": set_clipboard,
     "list_processes": list_processes,
     "screenshot": screenshot,
+    "get_screen_size": get_screen_size,
+    "mouse_move": mouse_move,
+    "mouse_click": mouse_click,
+    "mouse_scroll": mouse_scroll,
+    "type_text": type_text,
+    "press_keys": press_keys,
 }
 
 TOOL_SCHEMAS = [
@@ -296,7 +477,63 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "screenshot",
-        "description": "Take a screenshot of the whole screen so you can see what is on it.",
+        "description": "Take a screenshot of the main screen so you can see what is on it. "
+        "Mouse coordinates you give afterwards must be in this screenshot's pixel coordinates.",
         "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_screen_size",
+        "description": "Get the real pixel size of the main screen.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "mouse_move",
+        "description": "Move the mouse pointer to x, y (screenshot coordinates).",
+        "input_schema": {
+            "type": "object",
+            "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "mouse_click",
+        "description": "Click at x, y (screenshot coordinates). Take a screenshot first to find the target.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "double": {"type": "boolean", "description": "Double-click."},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "mouse_scroll",
+        "description": "Scroll the mouse wheel at the current pointer position. Positive = up, negative = down.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"amount": {"type": "integer"}},
+            "required": ["amount"],
+        },
+    },
+    {
+        "name": "type_text",
+        "description": "Type text into whatever has keyboard focus (click the field first). Supports any language.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "press_keys",
+        "description": "Press a key or shortcut, e.g. 'enter', 'ctrl+c', 'alt+tab', 'win+r', 'f5'.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"keys": {"type": "string"}},
+            "required": ["keys"],
+        },
     },
 ]

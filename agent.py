@@ -22,7 +22,14 @@ MAX_STEPS = 25  # tool-use rounds per task, to stop runaway loops
 
 SYSTEM_PROMPT = """You are a personal assistant running on the user's Windows PC.
 You can run PowerShell, read and write files, open apps and URLs, use the clipboard,
-list processes and take screenshots.
+list processes, take screenshots, and control the mouse and keyboard.
+
+Working with the screen:
+- Prefer PowerShell, files and open_target when they can do the job; they are faster and more reliable.
+- For anything that needs clicking: take a screenshot, click using coordinates from that screenshot,
+  then take another screenshot to check it worked before the next step.
+- Click a text field before using type_text. Never type passwords or payment details.
+- If the mouse is in the top-left corner (0,0) the user is stopping you.
 
 Rules:
 - Do the task, don't just describe it. Use tools, check results, fix errors.

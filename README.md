@@ -24,6 +24,20 @@ you> copy the text of notes.txt to the clipboard
 
 One-shot from a terminal: `python agent.py "list the 10 biggest files in Downloads"`
 
+## Mouse and keyboard control
+
+The agent can take a screenshot, then click, double-click, right-click, scroll, type text
+(any language) and press shortcuts such as `ctrl+c` or `alt+tab`. It uses the Windows API
+directly, so there is nothing extra to install.
+
+```
+you> open Notepad, type "meeting at 5pm", and save it to the Desktop as meeting.txt
+you> look at my screen and close the pop-up
+```
+
+Stop it at any time: **throw the mouse into the top-left corner** of the screen (the failsafe),
+or press Ctrl+C in the agent window. Use the default ask mode while you are testing this.
+
 ## Permissions
 
 | Mode | Command | Behavior |
